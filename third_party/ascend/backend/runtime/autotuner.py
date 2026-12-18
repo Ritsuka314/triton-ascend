@@ -60,6 +60,7 @@ from .dsl_analysis.vv_parser_options import (resolve_vv_parser_v2_enabled, resol
 from .utils import get_byte_per_numel, is_valid_axis_name, valid_axis_names
 from .ubtuner import UBTuner, get_origin_fn
 from .vector_axes import VectorAxes
+from .simt_packing_shortlist import PackingShortlist, timing_score
 
 # Import CV autotune components
 from .cv_autotune.generators.cv_tile_generator import CVTileGenerator
@@ -403,6 +404,7 @@ class AutoTilingTuner(Autotuner):
             self.user_configs = []
         else:
             self.user_configs = configs
+        self._packing_shortlist = PackingShortlist.from_environment()
         self.is_simt_mode = False
         self.user_specified_warps = None
         self.user_specified_num_stages = None
@@ -2249,34 +2251,48 @@ class AutoTilingTuner(Autotuner):
         kwargs = _remove_deprecated_npu_options(kwargs)
         self._inject_grid_num_tiles(kwargs)
         key = self.generate_key_and_configs(*args, **kwargs)
-        cache_miss = key not in self.cache
+        packing = None
+        if (self._packing_shortlist is not None and self.is_simt_mode and self.user_configs
+                and not self.auto_gen_config and not self.enable_ubtuner):
+            packing = self._packing_shortlist.prepare(self, key, args, kwargs)
+        cache_miss = packing is not None or key not in self.cache
         did_benchmark = False
         disk_cache_hit = False
         single_config_cache_pending = False
         if cache_miss:
             # prune configs
-            pruned_configs = self.prune_configs(kwargs)
+            legal_configs = self.prune_configs(kwargs)
+            pruned_configs = packing.candidates(legal_configs) if packing is not None else legal_configs
             diagnostics = self._user_config_diagnostics
             if diagnostics is not None:
                 for config, _, _ in diagnostics.results:
                     if config not in pruned_configs:
                         diagnostics.record(config, "pruned", "Removed by early_config_prune or perf_model/top_k.")
-            if self.enable_ubtuner or len(pruned_configs) > 1:
+            if self.enable_ubtuner or len(pruned_configs) > 1 or packing is not None:
 
                 def benchmark():
                     nonlocal did_benchmark
                     did_benchmark = True
                     bench_start = time.time()
-                    timings = self._batch_bench(*args, configs=pruned_configs, **kwargs)
-                    bench_end = time.time()
-                    self.bench_time = bench_end - bench_start
-                    self.cache[key] = builtins.min(timings, key=timings.get)
-                    full_nargs = {**self.nargs, **kwargs, **self.cache[key].all_kwargs()}
+                    if packing is None:
+                        timings = self._batch_bench(*args, configs=pruned_configs, **kwargs)
+                        winner = builtins.min(timings, key=timings.get)
+                        self.cache[key] = winner
+                    else:
+                        def bench(configs):
+                            return self._batch_bench(*args, configs=configs, **kwargs)
+
+                        timings = packing.benchmark(bench, pruned_configs, legal_configs)
+                        winner = builtins.min(timings, key=lambda cfg: timing_score(timings[cfg]))
+                    self.bench_time = time.time() - bench_start
+                    full_nargs = {**self.nargs, **kwargs, **winner.all_kwargs()}
                     self.pre_hook(full_nargs, reset_only=True)
                     self.configs_timings = timings
                     self._record_user_timings(timings)
+                    if packing is not None:
+                        packing.remember(self.cache, self.configs, timings, winner)
 
-                if self.cache_results:
+                if self.cache_results and packing is None:
                     disk_cache_hit = self.check_disk_cache(key, pruned_configs, benchmark)
                     if disk_cache_hit and self._user_config_diagnostics is not None:
                         for config in pruned_configs:

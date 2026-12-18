@@ -1,0 +1,56 @@
+Experimental SIMT autotuning for changing launch grids
+======================================================
+
+Use this branch to investigate a kernel that repeatedly launches different
+static grids under the same autotune key. For example, one batch size can
+favor a small superblock factor and another can favor a larger one.
+
+Quick demonstration
+-------------------
+
+From the repository root, with Python and pytest installed, run
+
+    python -m pytest -q -s --confcutdir=third_party/ascend/unittest/autotune_ut \
+        third_party/ascend/unittest/autotune_ut/test_simt_packing_shortlist.py \
+        -k packing_demo
+
+This uses synthetic scores and a stub launcher. The first grid tries all nine
+configurations. The next grid tries two for each of three packing factors.
+Revisiting either grid takes zero new trials. Drop the last line and trailing
+backslash to run the complete CPU policy suite.
+
+Device experiment
+-----------------
+
+Install this branch using the normal Triton Ascend build. Set the following
+variable before importing the decorated kernels in a fresh process.
+
+    export TRITON_ASCEND_SIMT_PACKING_SHORTLIST=1
+
+The default is off. The tuner reads the setting when it is constructed.
+For the control, unset the variable and restart the process. Leave the kernel,
+autotune key, candidate list and launch sequence unchanged.
+
+With compile_mode="simt_only", use a static grid of one to three positive
+Python integers and explicit configs with different superblock_factor values.
+Each ordinary tuning key gets its own initial ranking. After normal pruning,
+keep up to two valid candidates per factor. On a new grid, time the candidates
+still allowed by pruning. Retry the legal set if the intersection is empty
+or all shortlisted candidates fail to compile or time successfully. The
+initial ranking stays fixed. Per-grid winners live in memory for this tuner.
+
+Callable grids, automatic tile generation, UB tuning and unsupported launch
+options keep the ordinary path. The experiment bypasses disk result caching
+for participating searches. Keep the factor list, hints, pruning rules and
+hook behavior stable. Clear the ordinary cache after changing these in place.
+
+What to measure
+---------------
+
+Compare ordinary cache reuse, this experiment and a full search per grid.
+Log the selected configuration, incremental search time and number of trials.
+Retime the chosen binaries independently. Measure warm application throughput
+and how often a grid repeats. More accurate device selection can still lose
+overall when the extra searches or Python dispatch dominate. A stream of
+unique grids is a poor fit. This experiment does not bound cache growth or
+guarantee that the best candidate survives.
